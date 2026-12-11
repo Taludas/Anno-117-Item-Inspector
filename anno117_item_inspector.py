@@ -2,6 +2,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog, font as tkfont
 from PIL import Image, ImageTk
 import csv
+import contextlib
 import xml.etree.ElementTree as ET
 import os
 import re
@@ -543,6 +544,35 @@ ORIGIN_TO_DLC_KEY = {
     "DLC02": "dlc02",
     "DLC03": "dlc03"
 }
+
+# --- Version compare window: (items.csv column, UI label, kind) in the order the item details panel shows them ---
+COMPARE_FIELDS = [
+    ("Name", "Name", "loca"),
+    ("InfoDescription", "Description", "loca"),
+    ("Rarity", "Rarity", "rarity"),
+    ("Allocation", "Slot", "slot"),
+    ("Niche", "Niche", "niche"),
+    ("Origin", "Content", "origin"),
+    ("Icon", "Icon", "icon"),
+    ("MythicEffect Targets", "Heroic Effect Targets", "targets"),
+    ("MythicEffect Effects", "Heroic Effect", "effects"),
+    ("Targets", "Targets", "targets"),
+    ("Buff Effects", "Effects", "effects"),
+    ("Boost Condition", "Boost Condition", "condition"),
+    ("Boost Hint", "Boost Hint", "loca"),
+    ("BoostBuff Effects", "Boost Effects", "effects"),
+    ("Price", "Price", "plain"),
+    ("ObsidianPrice", "Obsidian Price", "plain"),
+    ("NeededPrestige", "Needed Prestige", "plain"),
+    ("IsMetaItem", "Meta Item", "flag"),
+    ("Source", "Sources", "sources"),
+]
+# Fields that are lists of entries (diffed entry by entry instead of as a whole)
+COMPARE_LIST_KINDS = {"targets", "effects", "sources"}
+CMP_ADD_FG, CMP_ADD_BG = "#a6e3a1", "#14301f"
+CMP_DEL_FG, CMP_DEL_BG = "#ff9e9e", "#3b1a22"
+CMP_CHANGED_FG = "#ffd700"
+CMP_STATUS_ORDER = {"new": 0, "removed": 1, "changed": 2, "same": 3}
 
 class ItemBrowserApp:
     def __init__(self, root):
@@ -1587,6 +1617,11 @@ class ItemBrowserApp:
         self.update_version_dropdown()
         self.version_var.trace("w", lambda *args: self.on_game_version_change())
 
+        compare_btn = tk.Button(row3, text="Compare Versions", command=self.open_compare_window, bg=BG_SECTION, fg=FG_MAIN, cursor="hand2")
+        compare_btn.pack(side=tk.LEFT, padx=5)
+        if len(self.available_versions) < 2:
+            compare_btn.config(state=tk.DISABLED, cursor="")
+
         self.setup_dlc_filter_button(row3)
 
         def open_kofi():
@@ -2068,6 +2103,7 @@ class ItemBrowserApp:
         self.tree_menu.add_command(label="Copy GUID", command=self.copy_tree_guid)
         self.tree_menu.add_separator()
         self.tree_menu.add_command(label="Export to XML", command=self.export_selected_item_xml)
+        self.tree_menu.add_command(label="Compare Versions...", command=self.open_compare_window)
 
         # Bind right-click
         self.tree.bind("<Button-3>", lambda e: self.tree_menu.post(e.x_root, e.y_root))
@@ -2309,6 +2345,8 @@ class ItemBrowserApp:
             self.refresh_table()
             if reload_version and not self.tree.selection():
                 self.clear_details_panel()
+            if getattr(self, 'compare_win', None) is not None:
+                self._cmp_reload()
 
         except Exception as e:
             import traceback
@@ -2977,6 +3015,300 @@ class ItemBrowserApp:
             current_guid = self.inheritance_lookup.get(current_guid)
         return ""
 
+    # Complex String Formatting: one raw effect entry (e.g. "ProductivityUpgrade: +50%") -> display text with [SIMG:] icon tags,
+    # \t columns (right-aligned value) and \n-separated "\t- " sub-lines. Used by the details panel and the version compare window.
+    def resolve_effect_text(self, text):
+        if not text or text == "None": return "None"
+
+        def localize_generic(t):
+            def replace_tech(m):
+                tk_match = m.group(0)
+                oid = BUFF_EFFECT_MAPPING.get(tk_match)
+                if oid:
+                    icon_path, loc_text = self.resolve_loca_and_icon(oid, tk_match)
+                    loc_text = loc_text.replace(":", "").strip()
+                    if icon_path:
+                        return f"[SIMG:{icon_path}] {loc_text}"
+                    return loc_text
+                return tk_match
+            t = re.sub(r'\b[a-zA-Z]+\b', replace_tech, t)
+
+            def replace_guid(m):
+                g = m.group(0)
+                if len(g.replace('-', '')) < 4: return g
+                res = self.get_resolved_name(g)
+
+                if not res.startswith("Unknown"):
+                    # --- FIX: Prepend the XML icon if it exists ---
+                    icon_path = self.asset_guid_to_icon.get(g)
+                    if icon_path:
+                        return f"[SIMG:{icon_path}] {res}"
+                    return res
+
+                return g
+            return re.sub(r'(?<![+\d\-.])\b-?\d{4,20}\b(?![%])', replace_guid, t)
+
+        add_eff_guid = ADDITIONAL_EFFECTS_ID[1] if isinstance(ADDITIONAL_EFFECTS_ID, list) else ADDITIONAL_EFFECTS_ID
+
+        # 1. SPECIAL CASE: ChangeNeedAttributesOf
+        if "ChangeNeedAttributesOf" in text:
+            # Find all occurrences: (Action) (GUID) (Attribute +Value)
+            matches = re.findall(r'(ChangeNeedAttributesOf)\s+(-?\d+):\s*([^|]+)', text)
+
+            if matches:
+                # --- STEP 1: Action Mapping (Always use the first match to define the block type) ---
+                action_key = matches[0][0]
+                a_oid = BUFF_EFFECT_MAPPING.get(action_key)
+                a_icon, a_loc = self.resolve_loca_and_icon(a_oid, action_key)
+
+                # Safety check for the path-based mapping we saw in debug
+                if not a_icon and isinstance(a_oid, str) and a_oid.endswith('.png'):
+                    a_icon, a_loc = a_oid, self.localization_map.get(action_key, "Need Attributes")
+
+                action_prefix = f"[SIMG:{a_icon}] {a_loc.strip()}"
+
+                # --- STEP 2 & 3: Grouping Attributes by Target GUID ---
+                # Format: { "2144": [formatted_attr_line1, formatted_attr_line2], ... }
+                grouped_data = {}
+
+                for _, target_guid, attr_raw in matches:
+                    t_id = target_guid.strip()
+
+                    # Process the Attribute (Step 3)
+                    subp = attr_raw.strip().rsplit(' ', 1)
+                    if len(subp) == 2:
+                        name_raw, val_raw = subp
+                        at_oid = BUFF_EFFECT_MAPPING.get(name_raw.strip())
+                        at_icon, at_loc = self.resolve_loca_and_icon(at_oid, name_raw.strip())
+
+                        attr_line = f"\t- [SIMG:{at_icon}] {at_loc}\t{val_raw.strip()}"
+                    else:
+                        attr_line = f"\t- {attr_raw.strip()}"
+
+                    # Grouping
+                    if t_id not in grouped_data:
+                        grouped_data[t_id] = []
+                    grouped_data[t_id].append(attr_line)
+
+                # --- STEP 4: Final UI Block Construction ---
+                result_blocks = []
+                for guid, lines in grouped_data.items():
+                    # Resolve Target Name & Icon from Asset Data (Step 2)
+                    t_name = self.get_resolved_name(guid)
+                    t_icon = self.get_target_icon(guid)
+                    target_str = f"[SIMG:{t_icon}] {t_name}"
+
+                    # Build the header line + all indented attributes
+                    # Using \t for the header ensures insert_effect_block handles icons correctly
+                    block = f"{action_prefix}\t{target_str}:\n" + "\n".join(lines)
+                    result_blocks.append(block)
+
+                return "\n\n".join(result_blocks)
+
+        # 2. SPECIAL CASE: IncidentImmunity
+        if "IncidentImmunity" in text:
+            raw_content = text.replace("IncidentImmunity", "").replace(":", "").strip()
+            raw_incidents = [i.strip() for i in raw_content.split(";") if i.strip()]
+            processed_incidents = []
+            for term in raw_incidents:
+                mapping_val = INCIDENT_MAPPING.get(term)
+                icon_path, loc_text = self.resolve_loca_and_icon(mapping_val, term)
+                if icon_path:
+                    processed_incidents.append(f"[SIMG:{icon_path}] {loc_text}")
+                else:
+                    processed_incidents.append(loc_text)
+
+            header_guid = "-6905739525374090419"
+            header_mapping = BUFF_EFFECT_MAPPING.get("IncidentImmunity", header_guid)
+            h_icon, h_text = self.resolve_loca_and_icon(header_mapping, "Incident Immunity")
+            header_with_icon = f"[SIMG:{h_icon}] {h_text.replace('{}', '').strip()}" if h_icon else h_text
+            return f"{header_with_icon}: {', '.join(processed_incidents)}"
+
+        # 3. SPECIAL CASE: Additional Effects (Radius/Scope)
+        if add_eff_guid in text:
+            add_eff_icon, add_eff_label = self.resolve_loca_and_icon(ADDITIONAL_EFFECTS_ID, "Additional Effects")
+            header = add_eff_label.replace(':', '').strip()
+            header_with_icon = f"[SIMG:{add_eff_icon}] {header}" if add_eff_icon else header
+
+            parts = text.split(' ', 1)
+            if len(parts) > 1:
+                resolved_attrs = localize_generic(parts[1])
+                attr_lines = []
+                for a in resolved_attrs.split(','):
+                    a = re.sub(r':\s*', ' ', a).strip()
+                    # If the value itself carries its own icon tag (e.g. a resolved product GUID), split right before that tag so the icon stays glued to the value on the right instead of trailing off the label on the left.
+                    icon_tags = list(re.finditer(r'\[(?:IMG|SIMG)[:\s].*?\]', a))
+                    if len(icon_tags) >= 2:
+                        split_pos = icon_tags[-1].start()
+                        left, right = a[:split_pos].strip(), a[split_pos:].strip()
+                        attr_lines.append(f"\t- {left}\t{right}")
+                        continue
+                    subp = a.rsplit(' ', 1)
+                    if len(subp) == 2:
+                        attr_lines.append(f"\t- {subp[0]}\t{subp[1]}")
+                    else:
+                        attr_lines.append(f"\t- {a}")
+                return header_with_icon + ":\n" + "\n".join(attr_lines)
+            return header_with_icon
+
+        # 4. SPECIAL CASE: ReplaceInputs (Old Input Icon+Name -> New Input Icon+Name)
+        elif "ReplaceInputs" in text:
+            mapping_val = BUFF_EFFECT_MAPPING.get("ReplaceInputs")
+            header_icon, header_text = self.resolve_loca_and_icon(mapping_val, "Replace Goods")
+            header_with_icon = f"[SIMG:{header_icon}] {header_text}:"
+
+            raw_data = text.replace("ReplaceInputs:", "").strip()
+            if "->" in raw_data:
+                old_guid, new_guid = [p.strip() for p in raw_data.split("->", 1)]
+            else:
+                old_guid, new_guid = raw_data.strip(), ""
+
+            old_icon = self.asset_guid_to_icon.get(old_guid)
+            old_name = self.get_resolved_name(old_guid)
+            new_icon = self.asset_guid_to_icon.get(new_guid)
+            new_name = self.get_resolved_name(new_guid)
+
+            arrow_icon = "data/ui/fhd/base/icon_content/generic/icon_2d_arrow_right.png"
+            sub_line = f"\t- [SIMG:{old_icon}] {old_name} [SIMG:{arrow_icon}] [SIMG:{new_icon}] {new_name}"
+            return f"{header_with_icon}\n{sub_line}"
+
+        # 5. SPECIAL CASE: SelfSupplyInput ("Self-supply {OldInput}" - a ReplaceInputs variant where NewInput is absent, meaning the input good is no longer required)
+        elif "SelfSupplyInput" in text:
+            old_guid = text.replace("SelfSupplyInput:", "").strip()
+            old_icon = self.asset_guid_to_icon.get(old_guid)
+            old_name = self.get_resolved_name(old_guid)
+            old_str = f"[SIMG:{old_icon}] {old_name}" if old_icon else old_name
+
+            template = self.localization_map.get("-6902431379744152273", "Self-supply {}")
+            seg = template.split("{}")
+            if len(seg) == 2:
+                header_icon = "data/ui/fhd/base/icon_content/generic/icon_2d_generic_rotation.png"
+                return f"[SIMG:{header_icon}] {seg[0]}{old_str}{seg[1]}"
+            return text
+
+        # 6. SPECIAL CASE: PassiveTradeReward ("{Amount}t {Reward} gained, for every {Amount}t {Sold} sold")
+        elif "PassiveTradeReward" in text:
+            raw_data = text.replace("PassiveTradeReward:", "").strip()
+            parts = raw_data.split()
+            if len(parts) == 4:
+                reward_amount, reward_product, sold_amount, sold_product = parts
+
+                reward_icon = self.asset_guid_to_icon.get(reward_product)
+                reward_name = self.get_resolved_name(reward_product)
+                reward_str = f"[SIMG:{reward_icon}] {reward_name}" if reward_icon else reward_name
+
+                sold_icon = self.asset_guid_to_icon.get(sold_product)
+                sold_name = self.get_resolved_name(sold_product)
+                sold_str = f"[SIMG:{sold_icon}] {sold_name}" if sold_icon else sold_name
+
+                template = self.localization_map.get("-6908854636596559606", "{}t {} gained, for every {}t {} sold")
+                seg = template.split("{}")
+                if len(seg) == 5:
+                    header_icon = "data/ui/fhd/base/icon_content/generic/icon_2d_ship_civilian.png"
+                    sentence = "".join([seg[0], reward_amount, seg[1], reward_str, seg[2], sold_amount, seg[3], sold_str, seg[4]])
+                    return f"[SIMG:{header_icon}] {sentence}"
+            return text
+
+        # 7. SPECIAL CASE: GenerateLimitedLode ("Replenishes {Amount}t of {Fertility} every {Minutes} minutes")
+        elif "GenerateLimitedLode" in text:
+            raw_data = text.replace("GenerateLimitedLode:", "").strip()
+            parts = raw_data.split()
+            if len(parts) == 3:
+                fertility_guid, amount, minutes = parts
+
+                f_icon = self.get_target_icon(fertility_guid)
+                f_name = self.get_resolved_name(fertility_guid)
+                fertility_str = f"[SIMG:{f_icon}] {f_name}" if f_icon else f_name
+
+                template = self.localization_map.get("-6906475771278835665", "Replenishes {}t of {} every {} minutes")
+                seg = template.split("{}")
+                if len(seg) == 4:
+                    header_icon = "data/ui/fhd/base/icon_content/generic/icon_2d_fertility.png"
+                    # The German source text reorders its arguments (minutes first); every other language keeps the English amount/fertility/minutes order.
+                    if self.current_language == "german":
+                        sentence = "".join([seg[0], minutes, seg[1], amount, seg[2], fertility_str, seg[3]])
+                    else:
+                        sentence = "".join([seg[0], amount, seg[1], fertility_str, seg[2], minutes, seg[3]])
+                    return f"[SIMG:{header_icon}] {sentence}"
+            return text
+
+        # 8. SPECIAL CASE: AdditionalOutput
+        elif "AdditionalOutput" in text:
+            # 1. Resolve Header using BUFF_EFFECT_MAPPING entry
+            # Entry: ["data/ui/fhd/base/icon_content/generic/icon_2d_generic_goods.png", "-6899820196143793484"]
+            mapping_val = BUFF_EFFECT_MAPPING.get("AdditionalOutput")
+            header_icon, header_text = self.resolve_loca_and_icon(mapping_val, "Additional Output")
+
+            header_with_icon = f"[SIMG:{header_icon}] {header_text}:"
+
+            # 2. Parse the CSV Data (e.g., "AdditionalOutput: 31697 1/10")
+            raw_data = text.replace("AdditionalOutput:", "").strip()
+            parts = raw_data.split()
+
+            if len(parts) >= 2:
+                # GUID and Amount provided
+                product_guid = parts[0]
+                amount = parts[1]
+                # Resolve product using single GUID string logic
+                prod_icon = self.asset_guid_to_icon.get(product_guid)
+                prod_text = self.get_resolved_name(product_guid)
+
+            else:
+                # No product GUID provided -> use your supplied fallback tuple
+                fallback_val = ["data/ui/fhd/base/icon_content/generic/icon_2d_generic_item.png", "-6913919693270396287"]
+                amount = parts[0] if parts else "1"
+                prod_icon, prod_text = self.resolve_loca_and_icon(fallback_val, "Storage")
+
+            # 3. Clean the product name
+            clean_product_name = re.sub(r'<[^>]+>', '', prod_text).replace("{}", "").strip()
+
+            # 4. Construct the output string (Matches "Additional Effects" layout)
+            # \t- for indentation, second \t for right-aligned amount
+            sub_line = f"\t- [SIMG:{prod_icon}] {clean_product_name}\t{amount}"
+
+            return f"{header_with_icon}\n{sub_line}"
+
+        # 9. SPECIAL CASE: GoodConsumptionUpgrade (same shape as the generic fallback below, just keeping the trailing colon that fallback headers otherwise strip)
+        elif "GoodConsumptionUpgrade" in text:
+            mapping_val = BUFF_EFFECT_MAPPING.get("GoodConsumptionUpgrade")
+            header_icon, header_text = self.resolve_loca_and_icon(mapping_val, "Goods Consumption")
+            header_with_icon = f"[SIMG:{header_icon}] {header_text}:"
+
+            raw_val = text.split(':', 1)[1].strip() if ':' in text else ""
+            localized_val = localize_generic(raw_val)
+            if localized_val:
+                return f"{header_with_icon}\t{localized_val}"
+            return header_with_icon
+
+        # 10. FINAL FALLBACK: Standard Effects (e.g., AttackPower: 10%)
+        # Split into Key and Value
+        parts = text.split(':', 1)
+        tech_key = parts[0].strip()
+        raw_val = parts[1].strip() if len(parts) > 1 else ""
+
+        # Resolve the Label and Icon for the Key
+        oid = BUFF_EFFECT_MAPPING.get(tech_key)
+        icon_path, loc_title = self.resolve_loca_and_icon(oid, tech_key)
+
+        # Fetch Icon and Name if the key is a GUID
+        if not icon_path and tech_key.replace('-', '').isdigit():
+            icon_path = self.asset_guid_to_icon.get(tech_key)
+            loc_name = self.get_resolved_name(tech_key)
+            if not loc_name.startswith("Unknown"):
+                loc_title = loc_name
+
+        title = loc_title.replace("{}", "").replace(":", "").strip().rstrip("!").strip()
+        header_with_icon = f"[SIMG:{icon_path}] {title}" if icon_path else title
+
+        # Localize the Value (important for OasisIDs in generic values)
+        localized_val = localize_generic(raw_val)
+
+        if localized_val:
+            # Use \t for the Right-Alignment logic
+            return f"{header_with_icon}\t{localized_val}"
+
+        return header_with_icon
+
     # Main Logic of what happens when you click on an item in the left panel
     def on_item_select(self, event):
         sel = self.tree.selection()
@@ -2984,6 +3316,10 @@ class ItemBrowserApp:
         guid = sel[0]
         data = next((item for item in self.items_data if item['GUID'] == guid), None)
         if not data: return
+
+        # An open version compare window follows the selected item
+        if getattr(self, 'compare_win', None) is not None:
+            self._cmp_show_item(guid)
 
         self.details_text.config(state=tk.NORMAL)
         self.details_text.delete("1.0", tk.END)
@@ -3111,299 +3447,8 @@ class ItemBrowserApp:
         # The merged container's closing tag_add("section_bg", merged_start, merged_end) below blankets the whole range, so track the Mythic/regular separator's range here to punch the shading back out of it afterwards (it should show the plain BG_MAIN background).
         mythic_gap_ranges = []
 
-        # Complex String Formatting
-        # Hoisted above the Mythic Effect block (which needs insert_effect_block/res_emb to render first, on top) and the regular Target/Buff rendering below it.
-        def res_emb(text):
-            if not text or text == "None": return "None"
-
-            def localize_generic(t):
-                def replace_tech(m):
-                    tk_match = m.group(0)
-                    oid = BUFF_EFFECT_MAPPING.get(tk_match)
-                    if oid:
-                        icon_path, loc_text = self.resolve_loca_and_icon(oid, tk_match)
-                        loc_text = loc_text.replace(":", "").strip()
-                        if icon_path:
-                            return f"[SIMG:{icon_path}] {loc_text}"
-                        return loc_text
-                    return tk_match
-                t = re.sub(r'\b[a-zA-Z]+\b', replace_tech, t)
-
-                def replace_guid(m):
-                    g = m.group(0)
-                    if len(g.replace('-', '')) < 4: return g
-                    res = self.get_resolved_name(g)
-
-                    if not res.startswith("Unknown"):
-                        # --- FIX: Prepend the XML icon if it exists ---
-                        icon_path = self.asset_guid_to_icon.get(g)
-                        if icon_path:
-                            return f"[SIMG:{icon_path}] {res}"
-                        return res
-
-                    return g
-                return re.sub(r'(?<![+\d\-.])\b-?\d{4,20}\b(?![%])', replace_guid, t)
-
-            add_eff_guid = ADDITIONAL_EFFECTS_ID[1] if isinstance(ADDITIONAL_EFFECTS_ID, list) else ADDITIONAL_EFFECTS_ID
-
-            # 1. SPECIAL CASE: ChangeNeedAttributesOf
-            if "ChangeNeedAttributesOf" in text:
-                # Find all occurrences: (Action) (GUID) (Attribute +Value)
-                matches = re.findall(r'(ChangeNeedAttributesOf)\s+(-?\d+):\s*([^|]+)', text)
-
-                if matches:
-                    # --- STEP 1: Action Mapping (Always use the first match to define the block type) ---
-                    action_key = matches[0][0]
-                    a_oid = BUFF_EFFECT_MAPPING.get(action_key)
-                    a_icon, a_loc = self.resolve_loca_and_icon(a_oid, action_key)
-
-                    # Safety check for the path-based mapping we saw in debug
-                    if not a_icon and isinstance(a_oid, str) and a_oid.endswith('.png'):
-                        a_icon, a_loc = a_oid, self.localization_map.get(action_key, "Need Attributes")
-
-                    action_prefix = f"[SIMG:{a_icon}] {a_loc.strip()}"
-
-                    # --- STEP 2 & 3: Grouping Attributes by Target GUID ---
-                    # Format: { "2144": [formatted_attr_line1, formatted_attr_line2], ... }
-                    grouped_data = {}
-
-                    for _, target_guid, attr_raw in matches:
-                        t_id = target_guid.strip()
-
-                        # Process the Attribute (Step 3)
-                        subp = attr_raw.strip().rsplit(' ', 1)
-                        if len(subp) == 2:
-                            name_raw, val_raw = subp
-                            at_oid = BUFF_EFFECT_MAPPING.get(name_raw.strip())
-                            at_icon, at_loc = self.resolve_loca_and_icon(at_oid, name_raw.strip())
-
-                            attr_line = f"\t- [SIMG:{at_icon}] {at_loc}\t{val_raw.strip()}"
-                        else:
-                            attr_line = f"\t- {attr_raw.strip()}"
-
-                        # Grouping
-                        if t_id not in grouped_data:
-                            grouped_data[t_id] = []
-                        grouped_data[t_id].append(attr_line)
-
-                    # --- STEP 4: Final UI Block Construction ---
-                    result_blocks = []
-                    for guid, lines in grouped_data.items():
-                        # Resolve Target Name & Icon from Asset Data (Step 2)
-                        t_name = self.get_resolved_name(guid)
-                        t_icon = self.get_target_icon(guid)
-                        target_str = f"[SIMG:{t_icon}] {t_name}"
-
-                        # Build the header line + all indented attributes
-                        # Using \t for the header ensures insert_effect_block handles icons correctly
-                        block = f"{action_prefix}\t{target_str}:\n" + "\n".join(lines)
-                        result_blocks.append(block)
-
-                    return "\n\n".join(result_blocks)
-
-            # 2. SPECIAL CASE: IncidentImmunity
-            if "IncidentImmunity" in text:
-                raw_content = text.replace("IncidentImmunity", "").replace(":", "").strip()
-                raw_incidents = [i.strip() for i in raw_content.split(";") if i.strip()]
-                processed_incidents = []
-                for term in raw_incidents:
-                    mapping_val = INCIDENT_MAPPING.get(term)
-                    icon_path, loc_text = self.resolve_loca_and_icon(mapping_val, term)
-                    if icon_path:
-                        processed_incidents.append(f"[SIMG:{icon_path}] {loc_text}")
-                    else:
-                        processed_incidents.append(loc_text)
-
-                header_guid = "-6905739525374090419"
-                header_mapping = BUFF_EFFECT_MAPPING.get("IncidentImmunity", header_guid)
-                h_icon, h_text = self.resolve_loca_and_icon(header_mapping, "Incident Immunity")
-                header_with_icon = f"[SIMG:{h_icon}] {h_text.replace('{}', '').strip()}" if h_icon else h_text
-                return f"{header_with_icon}: {', '.join(processed_incidents)}"
-
-            # 3. SPECIAL CASE: Additional Effects (Radius/Scope)
-            if add_eff_guid in text:
-                add_eff_icon, add_eff_label = self.resolve_loca_and_icon(ADDITIONAL_EFFECTS_ID, "Additional Effects")
-                header = add_eff_label.replace(':', '').strip()
-                header_with_icon = f"[SIMG:{add_eff_icon}] {header}" if add_eff_icon else header
-
-                parts = text.split(' ', 1)
-                if len(parts) > 1:
-                    resolved_attrs = localize_generic(parts[1])
-                    attr_lines = []
-                    for a in resolved_attrs.split(','):
-                        a = re.sub(r':\s*', ' ', a).strip()
-                        # If the value itself carries its own icon tag (e.g. a resolved product GUID), split right before that tag so the icon stays glued to the value on the right instead of trailing off the label on the left.
-                        icon_tags = list(re.finditer(r'\[(?:IMG|SIMG)[:\s].*?\]', a))
-                        if len(icon_tags) >= 2:
-                            split_pos = icon_tags[-1].start()
-                            left, right = a[:split_pos].strip(), a[split_pos:].strip()
-                            attr_lines.append(f"\t- {left}\t{right}")
-                            continue
-                        subp = a.rsplit(' ', 1)
-                        if len(subp) == 2:
-                            attr_lines.append(f"\t- {subp[0]}\t{subp[1]}")
-                        else:
-                            attr_lines.append(f"\t- {a}")
-                    return header_with_icon + ":\n" + "\n".join(attr_lines)
-                return header_with_icon
-
-            # 4. SPECIAL CASE: ReplaceInputs (Old Input Icon+Name -> New Input Icon+Name)
-            elif "ReplaceInputs" in text:
-                mapping_val = BUFF_EFFECT_MAPPING.get("ReplaceInputs")
-                header_icon, header_text = self.resolve_loca_and_icon(mapping_val, "Replace Goods")
-                header_with_icon = f"[SIMG:{header_icon}] {header_text}:"
-
-                raw_data = text.replace("ReplaceInputs:", "").strip()
-                if "->" in raw_data:
-                    old_guid, new_guid = [p.strip() for p in raw_data.split("->", 1)]
-                else:
-                    old_guid, new_guid = raw_data.strip(), ""
-
-                old_icon = self.asset_guid_to_icon.get(old_guid)
-                old_name = self.get_resolved_name(old_guid)
-                new_icon = self.asset_guid_to_icon.get(new_guid)
-                new_name = self.get_resolved_name(new_guid)
-
-                arrow_icon = "data/ui/fhd/base/icon_content/generic/icon_2d_arrow_right.png"
-                sub_line = f"\t- [SIMG:{old_icon}] {old_name} [SIMG:{arrow_icon}] [SIMG:{new_icon}] {new_name}"
-                return f"{header_with_icon}\n{sub_line}"
-
-            # 5. SPECIAL CASE: SelfSupplyInput ("Self-supply {OldInput}" - a ReplaceInputs variant where NewInput is absent, meaning the input good is no longer required)
-            elif "SelfSupplyInput" in text:
-                old_guid = text.replace("SelfSupplyInput:", "").strip()
-                old_icon = self.asset_guid_to_icon.get(old_guid)
-                old_name = self.get_resolved_name(old_guid)
-                old_str = f"[SIMG:{old_icon}] {old_name}" if old_icon else old_name
-
-                template = self.localization_map.get("-6902431379744152273", "Self-supply {}")
-                seg = template.split("{}")
-                if len(seg) == 2:
-                    header_icon = "data/ui/fhd/base/icon_content/generic/icon_2d_generic_rotation.png"
-                    return f"[SIMG:{header_icon}] {seg[0]}{old_str}{seg[1]}"
-                return text
-
-            # 6. SPECIAL CASE: PassiveTradeReward ("{Amount}t {Reward} gained, for every {Amount}t {Sold} sold")
-            elif "PassiveTradeReward" in text:
-                raw_data = text.replace("PassiveTradeReward:", "").strip()
-                parts = raw_data.split()
-                if len(parts) == 4:
-                    reward_amount, reward_product, sold_amount, sold_product = parts
-
-                    reward_icon = self.asset_guid_to_icon.get(reward_product)
-                    reward_name = self.get_resolved_name(reward_product)
-                    reward_str = f"[SIMG:{reward_icon}] {reward_name}" if reward_icon else reward_name
-
-                    sold_icon = self.asset_guid_to_icon.get(sold_product)
-                    sold_name = self.get_resolved_name(sold_product)
-                    sold_str = f"[SIMG:{sold_icon}] {sold_name}" if sold_icon else sold_name
-
-                    template = self.localization_map.get("-6908854636596559606", "{}t {} gained, for every {}t {} sold")
-                    seg = template.split("{}")
-                    if len(seg) == 5:
-                        header_icon = "data/ui/fhd/base/icon_content/generic/icon_2d_ship_civilian.png"
-                        sentence = "".join([seg[0], reward_amount, seg[1], reward_str, seg[2], sold_amount, seg[3], sold_str, seg[4]])
-                        return f"[SIMG:{header_icon}] {sentence}"
-                return text
-
-            # 7. SPECIAL CASE: GenerateLimitedLode ("Replenishes {Amount}t of {Fertility} every {Minutes} minutes")
-            elif "GenerateLimitedLode" in text:
-                raw_data = text.replace("GenerateLimitedLode:", "").strip()
-                parts = raw_data.split()
-                if len(parts) == 3:
-                    fertility_guid, amount, minutes = parts
-
-                    f_icon = self.get_target_icon(fertility_guid)
-                    f_name = self.get_resolved_name(fertility_guid)
-                    fertility_str = f"[SIMG:{f_icon}] {f_name}" if f_icon else f_name
-
-                    template = self.localization_map.get("-6906475771278835665", "Replenishes {}t of {} every {} minutes")
-                    seg = template.split("{}")
-                    if len(seg) == 4:
-                        header_icon = "data/ui/fhd/base/icon_content/generic/icon_2d_fertility.png"
-                        # The German source text reorders its arguments (minutes first); every other language keeps the English amount/fertility/minutes order.
-                        if self.current_language == "german":
-                            sentence = "".join([seg[0], minutes, seg[1], amount, seg[2], fertility_str, seg[3]])
-                        else:
-                            sentence = "".join([seg[0], amount, seg[1], fertility_str, seg[2], minutes, seg[3]])
-                        return f"[SIMG:{header_icon}] {sentence}"
-                return text
-
-            # 8. SPECIAL CASE: AdditionalOutput
-            elif "AdditionalOutput" in text:
-                # 1. Resolve Header using BUFF_EFFECT_MAPPING entry
-                # Entry: ["data/ui/fhd/base/icon_content/generic/icon_2d_generic_goods.png", "-6899820196143793484"]
-                mapping_val = BUFF_EFFECT_MAPPING.get("AdditionalOutput")
-                header_icon, header_text = self.resolve_loca_and_icon(mapping_val, "Additional Output")
-
-                header_with_icon = f"[SIMG:{header_icon}] {header_text}:"
-
-                # 2. Parse the CSV Data (e.g., "AdditionalOutput: 31697 1/10")
-                raw_data = text.replace("AdditionalOutput:", "").strip()
-                parts = raw_data.split()
-
-                if len(parts) >= 2:
-                    # GUID and Amount provided
-                    product_guid = parts[0]
-                    amount = parts[1]
-                    # Resolve product using single GUID string logic
-                    prod_icon = self.asset_guid_to_icon.get(product_guid)
-                    prod_text = self.get_resolved_name(product_guid)
-
-                else:
-                    # No product GUID provided -> use your supplied fallback tuple
-                    fallback_val = ["data/ui/fhd/base/icon_content/generic/icon_2d_generic_item.png", "-6913919693270396287"]
-                    amount = parts[0] if parts else "1"
-                    prod_icon, prod_text = self.resolve_loca_and_icon(fallback_val, "Storage")
-
-                # 3. Clean the product name
-                clean_product_name = re.sub(r'<[^>]+>', '', prod_text).replace("{}", "").strip()
-
-                # 4. Construct the output string (Matches "Additional Effects" layout)
-                # \t- for indentation, second \t for right-aligned amount
-                sub_line = f"\t- [SIMG:{prod_icon}] {clean_product_name}\t{amount}"
-
-                return f"{header_with_icon}\n{sub_line}"
-
-            # 9. SPECIAL CASE: GoodConsumptionUpgrade (same shape as the generic fallback below, just keeping the trailing colon that fallback headers otherwise strip)
-            elif "GoodConsumptionUpgrade" in text:
-                mapping_val = BUFF_EFFECT_MAPPING.get("GoodConsumptionUpgrade")
-                header_icon, header_text = self.resolve_loca_and_icon(mapping_val, "Goods Consumption")
-                header_with_icon = f"[SIMG:{header_icon}] {header_text}:"
-
-                raw_val = text.split(':', 1)[1].strip() if ':' in text else ""
-                localized_val = localize_generic(raw_val)
-                if localized_val:
-                    return f"{header_with_icon}\t{localized_val}"
-                return header_with_icon
-
-            # 10. FINAL FALLBACK: Standard Effects (e.g., AttackPower: 10%)
-            # Split into Key and Value
-            parts = text.split(':', 1)
-            tech_key = parts[0].strip()
-            raw_val = parts[1].strip() if len(parts) > 1 else ""
-
-            # Resolve the Label and Icon for the Key
-            oid = BUFF_EFFECT_MAPPING.get(tech_key)
-            icon_path, loc_title = self.resolve_loca_and_icon(oid, tech_key)
-
-            # Fetch Icon and Name if the key is a GUID
-            if not icon_path and tech_key.replace('-', '').isdigit():
-                icon_path = self.asset_guid_to_icon.get(tech_key)
-                loc_name = self.get_resolved_name(tech_key)
-                if not loc_name.startswith("Unknown"):
-                    loc_title = loc_name
-
-            title = loc_title.replace("{}", "").replace(":", "").strip().rstrip("!").strip()
-            header_with_icon = f"[SIMG:{icon_path}] {title}" if icon_path else title
-
-            # Localize the Value (important for OasisIDs in generic values)
-            localized_val = localize_generic(raw_val)
-
-            if localized_val:
-                # Use \t for the Right-Alignment logic
-                return f"{header_with_icon}\t{localized_val}"
-
-            return header_with_icon
+        # Effect entries are formatted by resolve_effect_text() (shared with the version compare window)
+        res_emb = self.resolve_effect_text
 
         # Insert Effects logic with bg tags, half spacing, and right-alignment
         def insert_effect_block(raw_str):
@@ -3844,6 +3889,533 @@ class ItemBrowserApp:
 
     # Type-ahead for the (readonly) filter dropdowns: pressing letters jumps to the next entry starting with them.
     # Works on the closed combobox (sets the value) and inside the opened list (moves the highlight).
+    # =====================================================================================
+    # VERSION COMPARE - what changed on an item between two game versions
+    # =====================================================================================
+
+    # Item rows, asset index and loca (current language) of one game version's data package, cached per (version, language).
+    def load_version_package(self, version):
+        cache = self.__dict__.setdefault("_version_pkg_cache", {})
+        key = (str(version), self.current_language)
+        if key in cache:
+            return cache[key]
+        for old_key in [k for k in cache if k[1] != self.current_language]:
+            del cache[old_key]  # language switched: packages in the old language are dead weight
+        base = os.path.join(VERSIONS_DIR, str(version))
+        pkg = {"version": str(version), "items": {}, "index": {}, "loca": {},
+               "name_cache": {}, "variants": None, "variants_for": None}
+        try:
+            with open(os.path.join(base, "items.csv"), encoding="utf-8-sig", newline="") as f:
+                for row in csv.DictReader(f):
+                    guid = (row.get("GUID") or "").strip()
+                    if guid:
+                        pkg["items"][guid] = row
+        except Exception as e:
+            print(f"Compare: items of {version} not loaded: {e}")
+        for rel, target in (("assets_index.json", "index"), (os.path.join("loca", f"{self.current_language}.json"), "loca")):
+            try:
+                with open(os.path.join(base, rel), encoding="utf-8") as f:
+                    pkg[target] = json.load(f)
+            except Exception as e:
+                print(f"Compare: {rel} of {version} not loaded: {e}")
+        cache[key] = pkg
+        return pkg
+
+    # Temporarily point every name/icon lookup at another game version's data, so the existing resolvers
+    # (names, targets, effects, sources, conditions) render that version's values. No-op for the loaded version.
+    @contextlib.contextmanager
+    def version_lookups(self, pkg):
+        if pkg["version"] == str(self.current_game_version):
+            yield
+            return
+        idx = pkg["index"]
+        swap = {
+            "asset_guid_to_loca_id": idx.get("loca", {}),
+            "asset_guid_to_icon": idx.get("icon", {}),
+            "inheritance_lookup": idx.get("base", {}),
+            "asset_associated_region": idx.get("region", {}),
+            "asset_farm_terrain": idx.get("farm", {}),
+            "asset_pool_first_item": idx.get("first", {}),
+            "asset_pool_members": idx.get("members", {}),
+            "localization_map": pkg["loca"],
+            "name_resolution_cache": pkg["name_cache"],
+            "_building_variants": pkg["variants"],
+            "_building_variants_for": pkg["variants_for"],
+        }
+        saved = {k: getattr(self, k, None) for k in swap}
+        for k, v in swap.items():
+            setattr(self, k, v)
+        try:
+            yield
+        finally:
+            pkg["variants"] = getattr(self, "_building_variants", None)
+            pkg["variants_for"] = getattr(self, "_building_variants_for", None)
+            for k, v in saved.items():
+                setattr(self, k, v)
+
+    @staticmethod
+    def _cmp_value(row, col):
+        v = (row.get(col) or "").strip() if row else ""
+        return "" if v == "None" else v
+
+    # A list field split into {entry key: raw entry}. Entries with the same key in both versions are compared
+    # with each other (e.g. "ProductivityUpgrade: +50%" vs "+75%"); targets are compared building by building.
+    @staticmethod
+    def _cmp_entries(kind, raw):
+        out = {}
+        if not raw:
+            return out
+        if kind == "targets":
+            for group in raw.split("|"):
+                members = group.split(":", 1)[1] if ":" in group else group
+                for m in members.split(";"):
+                    m = m.strip()
+                    if m:
+                        out.setdefault(m, m)
+        elif kind == "effects":
+            sep = "|" if "|" in raw else ","  # same split as the details panel
+            for entry in raw.split(sep):
+                entry = entry.strip()
+                if not entry:
+                    continue
+                base_key = entry.rsplit(":", 1)[0].strip() if ":" in entry else entry
+                key, n = base_key, 2
+                while key in out:
+                    key, n = f"{base_key}#{n}", n + 1
+                out[key] = entry
+        elif kind == "sources":
+            for part in raw.split("|"):
+                part = part.strip()
+                if not part:
+                    continue
+                m = re.match(r"(\d+)\s*\[", part)  # reward pools: same pool with another drop chance = changed entry
+                out.setdefault(m.group(1) if m else part, part)
+        return out
+
+    def _cmp_field_changed(self, col, kind, row_a, row_b, pkg_a, pkg_b):
+        va, vb = self._cmp_value(row_a, col), self._cmp_value(row_b, col)
+        if kind == "loca":  # compare the text, not the loca id
+            return pkg_a["loca"].get(va, va) != pkg_b["loca"].get(vb, vb)
+        if kind in COMPARE_LIST_KINDS:
+            return self._cmp_entries(kind, va) != self._cmp_entries(kind, vb)
+        if kind == "flag":
+            return (va == "1") != (vb == "1")
+        return va != vb
+
+    def _cmp_changed_fields(self, guid, pkg_a, pkg_b):
+        row_a, row_b = pkg_a["items"].get(guid, {}), pkg_b["items"].get(guid, {})
+        return [col for col, _, kind in COMPARE_FIELDS if self._cmp_field_changed(col, kind, row_a, row_b, pkg_a, pkg_b)]
+
+    # Display lines (may carry [SIMG:] icon tags and \t value columns) of one field value / list entry,
+    # rendered with whatever version's lookups are active.
+    def _cmp_render(self, kind, value):
+        if kind == "origin":
+            dlc_key = ORIGIN_TO_DLC_KEY.get(value, "base")
+            icon, text = self.resolve_loca_and_icon(DLC_ICONS.get(dlc_key, DLC_ICONS["base"]), value or "Base Game")
+            return [f"[SIMG:{icon}] {text}" if icon else text]
+        if not value:
+            return []
+        if kind == "loca":
+            return [self.localization_map.get(value, value).strip()]
+        if kind == "rarity":
+            oid = RARITY_LOCA_MAPPING.get(value)
+            return [self.localization_map.get(oid, value) if oid else value]
+        if kind in ("slot", "niche"):
+            mapping = SLOT_LOCA_MAPPING if kind == "slot" else NICHE_LOCA_MAPPING
+            icon, text = self.resolve_loca_and_icon(mapping.get(value), value)
+            return [f"[SIMG:{icon}] {text}" if icon else text]
+        if kind == "icon":
+            file_name = value.replace("\\", "/").rsplit("/", 1)[-1]
+            return [f"[SIMG:{value}] {file_name}"]
+        if kind == "flag":
+            return ["Yes" if value == "1" else "No"]
+        if kind == "condition":
+            return [self.resolve_boost_condition(value)]
+        if kind == "targets":
+            name, _ = self.get_target_info(value)
+            icon = self.get_target_icon(value)
+            return [f"[SIMG:{icon}] {name}" if icon else name]
+        if kind == "effects":
+            lines = []
+            for line in (self.resolve_effect_text(value) or value).split("\n"):
+                if not line.strip() or line == "None":
+                    continue
+                if "\t" not in line:  # same right-aligned value column as the details panel
+                    parts = line.rsplit(" ", 1)
+                    if len(parts) == 2 and any(c.isdigit() for c in parts[1]) and not parts[1].endswith("]"):
+                        line = f"{parts[0]}\t{parts[1]}"
+                lines.append(line)
+            return lines
+        if kind == "sources":
+            return (self.resolve_source(value) or [value])[:1]
+        return [value]
+
+    # {column: lines} for single-value fields, {column: {entry key: lines}} for list fields - rendered with pkg's data.
+    def _cmp_render_row(self, pkg, row):
+        out = {}
+        if not row:
+            return out
+        with self.version_lookups(pkg):
+            for col, _, kind in COMPARE_FIELDS:
+                val = self._cmp_value(row, col)
+                is_list = kind in COMPARE_LIST_KINDS
+                try:
+                    if is_list:
+                        out[col] = {k: self._cmp_render(kind, e) for k, e in self._cmp_entries(kind, val).items()}
+                    else:
+                        out[col] = self._cmp_render(kind, val)
+                except Exception as e:
+                    print(f"Compare: could not render {col} of {pkg['version']}: {e}")
+                    out[col] = {k: [e_raw] for k, e_raw in self._cmp_entries(kind, val).items()} if is_list else ([val] if val else [])
+        return out
+
+    def open_compare_window(self, guid=None):
+        if len(self.available_versions) < 2:
+            return
+        if guid is None and hasattr(self, "tree"):
+            sel = self.tree.selection()
+            guid = sel[0] if sel else None
+
+        win = getattr(self, "compare_win", None)
+        if win is not None and win.winfo_exists():
+            win.deiconify()
+            win.lift()
+            win.focus_force()
+            if guid:
+                self._cmp_show_item(guid)
+            return
+
+        self._cmp_guid = guid
+        self._cmp_rendered_key = None
+        self._cmp_rows = []
+
+        win = tk.Toplevel(self.root)
+        self.compare_win = win
+        win.title("Compare Game Versions")
+        win.configure(bg=BG_MAIN)
+        self.root.update_idletasks()
+        w_w, w_h = 1280, 820
+        x = self.root.winfo_x() + max(0, (self.root.winfo_width() - w_w) // 2)
+        y = self.root.winfo_y() + max(0, (self.root.winfo_height() - w_h) // 2)
+        win.geometry(f"{w_w}x{w_h}+{x}+{y}")
+        win.minsize(900, 500)
+        if platform.system() == "Windows":
+            try:
+                win.iconbitmap(resource_path("data/ui/anno117_item_inspector.ico"))
+            except Exception:
+                pass
+        win.protocol("WM_DELETE_WINDOW", self._cmp_close)
+
+        # --- Row 1: version A -> version B ---
+        bar = tk.Frame(win, bg=BG_MAIN, padx=10, pady=8)
+        bar.pack(side=tk.TOP, fill=tk.X)
+        displays = [self.version_display(v) for v in reversed(self.available_versions)]  # newest first, like the main dropdown
+        self._cmp_display_to_id = {self.version_display(v): str(v) for v in self.available_versions}
+        versions = [str(v) for v in self.available_versions]
+        cur = str(self.current_game_version)
+        i = versions.index(cur) if cur in versions else len(versions) - 1
+        # Default: the loaded version against the one before it
+        a, b = (versions[i - 1], versions[i]) if i > 0 else (versions[0], versions[1])
+
+        tk.Label(bar, text="Compare:", bg=BG_MAIN, fg=FG_MAIN, font=FONT_BODY).pack(side=tk.LEFT, padx=(0, 4))
+        self._cmp_a_var = tk.StringVar(value=self.version_display(a))
+        ttk.Combobox(bar, textvariable=self._cmp_a_var, values=displays, state="readonly", width=12).pack(side=tk.LEFT)
+        tk.Label(bar, text="→", bg=BG_MAIN, fg=FG_MAIN, font=FONT_UI_BOLD).pack(side=tk.LEFT, padx=6)
+        self._cmp_b_var = tk.StringVar(value=self.version_display(b))
+        ttk.Combobox(bar, textvariable=self._cmp_b_var, values=displays, state="readonly", width=12).pack(side=tk.LEFT)
+        tk.Button(bar, text="Swap", command=self._cmp_swap, bg=BG_SECTION, fg=FG_MAIN, cursor="hand2").pack(side=tk.LEFT, padx=8)
+        self._cmp_summary = tk.Label(bar, text="", bg=BG_MAIN, fg=FG_DIM, font=FONT_BODY)
+        self._cmp_summary.pack(side=tk.LEFT, padx=10)
+
+        # --- Row 2: list filters ---
+        bar2 = tk.Frame(win, bg=BG_MAIN, padx=10)
+        bar2.pack(side=tk.TOP, fill=tk.X, pady=(0, 8))
+        tk.Label(bar2, text="Search:", bg=BG_MAIN, fg=FG_MAIN, font=FONT_BODY).pack(side=tk.LEFT, padx=(0, 4))
+        self._cmp_search_var = tk.StringVar()
+        tk.Entry(bar2, textvariable=self._cmp_search_var, width=30).pack(side=tk.LEFT)
+        check_opts = dict(bg=BG_MAIN, fg=FG_MAIN, selectcolor=BG_SECTION, activebackground=BG_MAIN,
+                          activeforeground=FG_MAIN, font=FONT_BODY, cursor="hand2", highlightthickness=0)
+        self._cmp_changed_only_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(bar2, text="Changed items only", variable=self._cmp_changed_only_var,
+                       command=self._cmp_fill_list, **check_opts).pack(side=tk.LEFT, padx=(15, 5))
+        self._cmp_show_same_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(bar2, text="Show unchanged fields", variable=self._cmp_show_same_var,
+                       command=self._cmp_render_detail, **check_opts).pack(side=tk.LEFT, padx=5)
+        legend = tk.Frame(bar2, bg=BG_MAIN)
+        legend.pack(side=tk.RIGHT)
+        for text, fg in (("New", CMP_ADD_FG), ("Removed", CMP_DEL_FG), ("Changed", CMP_CHANGED_FG)):
+            tk.Label(legend, text=f"■ {text}", bg=BG_MAIN, fg=fg, font=FONT_SMALL).pack(side=tk.LEFT, padx=5)
+
+        tk.Frame(win, bg="#444444", height=1).pack(side=tk.TOP, fill=tk.X)
+
+        # --- Body: item list | diff of the selected item ---
+        body = tk.PanedWindow(win, orient=tk.HORIZONTAL, bg=BG_MAIN, sashwidth=4, borderwidth=0)
+        body.pack(fill=tk.BOTH, expand=True)
+
+        left = tk.Frame(body, bg=BG_MAIN)
+        style = ttk.Style()
+        style.configure("Compare.Treeview", background=BG_MAIN, foreground=FG_MAIN, fieldbackground=BG_MAIN,
+                        font=FONT_SMALL, rowheight=28, borderwidth=0)
+        style.configure("Compare.Treeview.Heading", background=BG_SECTION, foreground=FG_MAIN, font=FONT_UI_BOLD, borderwidth=1)
+        style.map("Compare.Treeview", background=[("selected", BG_SECTION)])
+        l_scroll = tk.Scrollbar(left, bg=BG_MAIN, activebackground=BG_SECTION, troughcolor=BG_MAIN)
+        l_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        tree = ttk.Treeview(left, columns=("Name", "Status"), show="headings", style="Compare.Treeview",
+                            selectmode="browse", yscrollcommand=l_scroll.set)
+        tree.heading("Name", text="Item Name", anchor="w")
+        tree.heading("Status", text="Change")
+        tree.column("Name", width=290, anchor="w", stretch=tk.YES)
+        tree.column("Status", width=120, anchor="center", stretch=tk.NO)
+        tree.tag_configure("new", foreground=CMP_ADD_FG)
+        tree.tag_configure("removed", foreground=CMP_DEL_FG)
+        tree.tag_configure("changed", foreground=CMP_CHANGED_FG)
+        tree.tag_configure("same", foreground=FG_DIM)
+        tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        l_scroll.config(command=tree.yview)
+        tree.bind("<<TreeviewSelect>>", self._cmp_on_select)
+        self._cmp_tree = tree
+
+        right = tk.Frame(body, bg=BG_MAIN)
+        r_scroll = tk.Scrollbar(right, bg=BG_MAIN, activebackground=BG_SECTION, troughcolor=BG_MAIN, bd=0, highlightthickness=0)
+        r_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        t = tk.Text(right, bg=BG_MAIN, fg=FG_MAIN, font=FONT_BODY, wrap=tk.NONE, padx=15, pady=10, borderwidth=0,
+                    insertbackground=FG_MAIN, insertofftime=0, yscrollcommand=r_scroll.set, state=tk.DISABLED)
+        t.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        r_scroll.config(command=t.yview)
+        t.tag_configure("cmp_title", font=FONT_TITLE)
+        t.tag_configure("cmp_dim", font=FONT_SMALL, foreground=FG_DIM)
+        t.tag_configure("cmp_status", font=FONT_UI_BOLD)
+        t.tag_configure("cmp_header", font=FONT_UI_BOLD, foreground=FG_MAIN, background=BG_SECTION, spacing1=4, spacing3=4)
+        t.tag_configure("cmp_line", font=FONT_BODY, spacing1=2)
+        t.tag_configure("cmp_ind", font=FONT_BODY, spacing1=2)
+        t.tag_configure("cmp_wrap", wrap=tk.WORD, lmargin2=28)
+        t.tag_configure("cmp_add", foreground=CMP_ADD_FG, background=CMP_ADD_BG)
+        t.tag_configure("cmp_del", foreground=CMP_DEL_FG, background=CMP_DEL_BG)
+        t.tag_configure("cmp_same", foreground=FG_DIM)
+        t.tag_configure("cmp_gap", font=FONT_HALF_SPACE)
+        # Effect values are right-aligned at the panel's right edge, which moves with the window size
+        def retab(event):
+            right_edge = max(300, event.width - 2 * 15 - 20)
+            t.tag_configure("cmp_line", tabs=(right_edge, "right"))
+            t.tag_configure("cmp_ind", tabs=(50, "left", right_edge, "right"))
+        t.bind("<Configure>", retab)
+        self._cmp_text = t
+
+        body.add(left, width=440, minsize=300)
+        body.add(right, minsize=450, stretch="always")
+
+        self._cmp_a_var.trace("w", lambda *args: self._cmp_reload())
+        self._cmp_b_var.trace("w", lambda *args: self._cmp_reload())
+        self._cmp_search_var.trace("w", lambda *args: self._cmp_fill_list())
+
+        self._cmp_reload()
+
+    def _cmp_close(self):
+        win = getattr(self, "compare_win", None)
+        self.compare_win = None
+        if win is not None:
+            win.destroy()
+
+    def _cmp_swap(self):
+        a, b = self._cmp_a_var.get(), self._cmp_b_var.get()
+        self._cmp_suppress_reload = True
+        self._cmp_a_var.set(b)
+        self._cmp_suppress_reload = False
+        self._cmp_b_var.set(a)
+
+    def _cmp_versions(self):
+        return self._cmp_display_to_id.get(self._cmp_a_var.get()), self._cmp_display_to_id.get(self._cmp_b_var.get())
+
+    # (Re)load both versions and rebuild the change list
+    def _cmp_reload(self):
+        win = getattr(self, "compare_win", None)
+        if win is None or getattr(self, "_cmp_suppress_reload", False):
+            return
+        a, b = self._cmp_versions()
+        if not a or not b:
+            return
+        # The display names carry "(latest)" - refresh the mapping in case the manifest changed
+        self._cmp_display_to_id = {self.version_display(v): str(v) for v in self.available_versions}
+        win.config(cursor="watch")
+        win.update_idletasks()
+        try:
+            pkg_a, pkg_b = self.load_version_package(a), self.load_version_package(b)
+            self._cmp_pkg_a, self._cmp_pkg_b = pkg_a, pkg_b
+            items_a, items_b = pkg_a["items"], pkg_b["items"]
+            names = {}
+            with self.version_lookups(pkg_b):
+                for guid in items_b:
+                    names[guid] = self.get_resolved_name(guid)
+            with self.version_lookups(pkg_a):
+                for guid in items_a:
+                    if guid not in names:
+                        names[guid] = self.get_resolved_name(guid)
+            rows = []
+            counts = {"new": 0, "removed": 0, "changed": 0}
+            for guid in set(items_a) | set(items_b):
+                row_a, row_b = items_a.get(guid), items_b.get(guid)
+                # Like the main list: items without any source aren't obtainable and aren't shown
+                if not (self._cmp_value(row_a, "Source") or self._cmp_value(row_b, "Source")):
+                    continue
+                if row_a is None:
+                    status, text = "new", "New"
+                elif row_b is None:
+                    status, text = "removed", "Removed"
+                else:
+                    n = len(self._cmp_changed_fields(guid, pkg_a, pkg_b))
+                    status, text = ("changed", f"Changed ({n})") if n else ("same", "Unchanged")
+                if status in counts:
+                    counts[status] += 1
+                rows.append((guid, names.get(guid, guid), status, text))
+            rows.sort(key=lambda r: (CMP_STATUS_ORDER[r[2]], fold(r[1]), r[0]))
+            self._cmp_rows = rows
+            if a == b:
+                summary = "Select two different game versions"
+            else:
+                summary = f"{a} → {b}:   {counts['new']} new  ·  {counts['removed']} removed  ·  {counts['changed']} changed"
+            self._cmp_summary.config(text=summary)
+        finally:
+            win.config(cursor="")
+        self._cmp_rendered_key = None
+        self._cmp_fill_list()
+        self._cmp_render_detail()
+
+    def _cmp_fill_list(self):
+        tree = self._cmp_tree
+        query = fold(self._cmp_search_var.get().strip())
+        changed_only = self._cmp_changed_only_var.get()
+        tree.delete(*tree.get_children())
+        for guid, name, status, text in self._cmp_rows:
+            if changed_only and status == "same" and guid != self._cmp_guid:
+                continue
+            if query and query not in fold(name) and query not in guid:
+                continue
+            tree.insert("", tk.END, iid=guid, values=(name, text), tags=(status,))
+        if self._cmp_guid and tree.exists(self._cmp_guid):
+            tree.selection_set(self._cmp_guid)
+            tree.see(self._cmp_guid)
+
+    def _cmp_on_select(self, event=None):
+        sel = self._cmp_tree.selection()
+        if sel:
+            self._cmp_guid = sel[0]
+            self._cmp_render_detail()
+
+    # Show an item (e.g. the one selected in the main list) - added to the list even when it is unchanged
+    def _cmp_show_item(self, guid):
+        if getattr(self, "compare_win", None) is None or guid == self._cmp_guid:
+            return
+        self._cmp_guid = guid
+        tree = self._cmp_tree
+        if not tree.exists(guid):
+            self._cmp_fill_list()
+        if tree.exists(guid):
+            tree.selection_set(guid)
+            tree.see(guid)
+        self._cmp_render_detail()
+
+    def _cmp_insert_lines(self, lines, style, wrap):
+        sign = {"add": "+", "del": "−", "same": " "}[style]
+        for line in lines:
+            layout = "cmp_ind" if line.startswith("\t-") else "cmp_line"
+            tags = (layout, f"cmp_{style}") + (("cmp_wrap",) if wrap else ())
+            self.insert_text_with_icons(self._cmp_text, f"{sign} {line}\n", tags)
+
+    def _cmp_render_detail(self):
+        if getattr(self, "compare_win", None) is None:
+            return
+        a, b = self._cmp_versions()
+        guid = self._cmp_guid
+        show_same = self._cmp_show_same_var.get()
+        key = (guid, a, b, show_same, self.current_language)
+        if key == self._cmp_rendered_key:
+            return
+        self._cmp_rendered_key = key
+
+        t = self._cmp_text
+        t.config(state=tk.NORMAL)
+        t.delete("1.0", tk.END)
+        try:
+            pkg_a, pkg_b = self._cmp_pkg_a, self._cmp_pkg_b
+            if not guid:
+                t.insert(tk.END, "Select an item on the left to see what changed between the two game versions.", "cmp_dim")
+                return
+            row_a, row_b = pkg_a["items"].get(guid), pkg_b["items"].get(guid)
+            if row_a is None and row_b is None:
+                t.insert(tk.END, f"Item {guid} exists in neither version.", "cmp_dim")
+                return
+
+            # --- Header: icon, name, GUID, overall status ---
+            ref_pkg, ref_row = (pkg_b, row_b) if row_b is not None else (pkg_a, row_a)
+            with self.version_lookups(ref_pkg):
+                name = self.get_resolved_name(guid)
+            icon = (ref_row.get("Icon") or "").strip()
+            if icon:
+                self.insert_text_with_icons(t, f"[IMG:{icon}] ", ("cmp_title",))
+            t.insert(tk.END, f"{name}\n", "cmp_title")
+            t.insert(tk.END, f"GUID {guid}\n", "cmp_dim")
+            if row_a is None:
+                t.insert(tk.END, f"New in {b} - not in {a}\n", ("cmp_status", "cmp_add"))
+            elif row_b is None:
+                t.insert(tk.END, f"Not in {b} - only in {a}\n", ("cmp_status", "cmp_del"))
+            else:
+                n = len(self._cmp_changed_fields(guid, pkg_a, pkg_b))
+                if n:
+                    t.insert(tk.END, f"{n} changed field{'s' if n != 1 else ''} from {a} to {b}\n", "cmp_status")
+                else:
+                    t.insert(tk.END, f"No changes between {a} and {b}\n", ("cmp_status", "cmp_same"))
+            t.insert(tk.END, f"− {a}", ("cmp_dim", "cmp_del"))
+            t.insert(tk.END, "    ", "cmp_dim")
+            t.insert(tk.END, f"+ {b}", ("cmp_dim", "cmp_add"))
+            t.insert(tk.END, "\n\n", "cmp_dim")
+
+            render_a = self._cmp_render_row(pkg_a, row_a)
+            render_b = self._cmp_render_row(pkg_b, row_b)
+
+            # --- One block per field ---
+            for col, label, kind in COMPARE_FIELDS:
+                changed = self._cmp_field_changed(col, kind, row_a or {}, row_b or {}, pkg_a, pkg_b)
+                if not changed and not show_same:
+                    continue
+                wrap = kind != "effects"
+                if kind in COMPARE_LIST_KINDS:
+                    raw_a = self._cmp_entries(kind, self._cmp_value(row_a, col))
+                    raw_b = self._cmp_entries(kind, self._cmp_value(row_b, col))
+                    if not raw_a and not raw_b:
+                        continue
+                    lines_a, lines_b = render_a.get(col, {}), render_b.get(col, {})
+                    t.insert(tk.END, f" {label}\n", "cmp_header")
+                    same = 0
+                    for k in list(raw_b) + [k for k in raw_a if k not in raw_b]:
+                        if k in raw_a and k in raw_b and raw_a[k] == raw_b[k]:
+                            same += 1
+                            if show_same:
+                                self._cmp_insert_lines(lines_b.get(k, []), "same", wrap)
+                            continue
+                        if k in raw_a:
+                            self._cmp_insert_lines(lines_a.get(k, []), "del", wrap)
+                        if k in raw_b:
+                            self._cmp_insert_lines(lines_b.get(k, []), "add", wrap)
+                    if same and not show_same:
+                        t.insert(tk.END, f"   + {same} unchanged entr{'y' if same == 1 else 'ies'}\n", "cmp_dim")
+                else:
+                    lines_a, lines_b = render_a.get(col, []), render_b.get(col, [])
+                    if not lines_a and not lines_b:
+                        continue
+                    t.insert(tk.END, f" {label}\n", "cmp_header")
+                    if changed:
+                        self._cmp_insert_lines(lines_a or ["—"], "del", wrap)
+                        self._cmp_insert_lines(lines_b or ["—"], "add", wrap)
+                    else:
+                        self._cmp_insert_lines(lines_b or lines_a, "same", wrap)
+                t.insert(tk.END, "\n", "cmp_gap")
+        except Exception:
+            import traceback
+            traceback.print_exc()
+        finally:
+            t.config(state=tk.DISABLED)
+            t.yview_moveto(0)
+
     def _install_dropdown_typeahead(self):
         self._ta_buffer = ""
         self._ta_after = None
